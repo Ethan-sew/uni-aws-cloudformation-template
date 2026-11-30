@@ -1,0 +1,433 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Clean portable CloudFormation template for the BMIT3273 highly available student-record web application.
+Parameters:
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/canonical/ubuntu/server/noble/stable/current/amd64/hvm/ebs-gp3/ami-id
+    Description: Latest Ubuntu 24.04 LTS amd64 AMI from Canonical public SSM parameters.
+  KeyName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Default: vockey
+    Description: EC2 key pair available in the AWS Academy learner lab.
+  InstanceProfileName:
+    Type: String
+    Default: LabInstanceProfile
+    Description: Existing AWS Academy instance profile used by the web instances.
+  DBUsername:
+    Type: String
+    Default: nodeapp
+    MinLength: 1
+    MaxLength: 16
+    AllowedPattern: ^[a-zA-Z][a-zA-Z0-9_]*$
+    Description: MySQL master/application username for this disposable test stack.
+  DBPassword:
+    Type: String
+    NoEcho: true
+    MinLength: 8
+    MaxLength: 41
+    AllowedPattern: ^[^/"@]{8,41}$
+    ConstraintDescription: 8-41 characters; do not use /, " or @.
+    Description: MySQL password. Do not commit a real password into the template.
+  SSHLocation:
+    Type: String
+    Default: 0.0.0.0/32
+    Description: Optional CIDR allowed to SSH to web instances. Default effectively disables remote SSH; replace with your
+      public-IP/32 if needed.
+  GitRepoUrl:
+    Type: String
+    Default: https://github.com/Ethan-sew/uni-aws-app.git
+    Description: Git repository containing codebase_partner.
+Resources:
+  CCVPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+      - Key: Name
+        Value: cc-vpc
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+      - Key: Name
+        Value: cc-igw
+  GatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId:
+        Ref: CCVPC
+      InternetGatewayId:
+        Ref: InternetGateway
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId:
+        Ref: CCVPC
+      AvailabilityZone: us-east-1a
+      CidrBlock: 10.0.1.0/24
+      MapPublicIpOnLaunch: true
+      Tags:
+      - Key: Name
+        Value: cc-subnet-public1-us-east-1a
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId:
+        Ref: CCVPC
+      AvailabilityZone: us-east-1b
+      CidrBlock: 10.0.2.0/24
+      MapPublicIpOnLaunch: true
+      Tags:
+      - Key: Name
+        Value: cc-subnet-public2-us-east-1b
+  PrivateDBSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId:
+        Ref: CCVPC
+      AvailabilityZone: us-east-1a
+      CidrBlock: 10.0.11.0/24
+      MapPublicIpOnLaunch: false
+      Tags:
+      - Key: Name
+        Value: cc-subnet-private1-us-east-1a
+  PrivateDBSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId:
+        Ref: CCVPC
+      AvailabilityZone: us-east-1b
+      CidrBlock: 10.0.12.0/24
+      MapPublicIpOnLaunch: false
+      Tags:
+      - Key: Name
+        Value: cc-subnet-private2-us-east-1b
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId:
+        Ref: CCVPC
+      Tags:
+      - Key: Name
+        Value: cc-rtb-public
+  PublicDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: GatewayAttachment
+    Properties:
+      RouteTableId:
+        Ref: PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId:
+        Ref: InternetGateway
+  PublicSubnet1RouteAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId:
+        Ref: PublicSubnet1
+      RouteTableId:
+        Ref: PublicRouteTable
+  PublicSubnet2RouteAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId:
+        Ref: PublicSubnet2
+      RouteTableId:
+        Ref: PublicRouteTable
+  PrivateRouteTable1:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId:
+        Ref: CCVPC
+      Tags:
+      - Key: Name
+        Value: cc-rtb-private1-us-east-1a
+  PrivateRouteTable2:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId:
+        Ref: CCVPC
+      Tags:
+      - Key: Name
+        Value: cc-rtb-private2-us-east-1b
+  PrivateSubnet1RouteAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId:
+        Ref: PrivateDBSubnet1
+      RouteTableId:
+        Ref: PrivateRouteTable1
+  PrivateSubnet2RouteAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId:
+        Ref: PrivateDBSubnet2
+      RouteTableId:
+        Ref: PrivateRouteTable2
+  ALBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: cc-alb-sg
+      GroupDescription: Public HTTP access to the Application Load Balancer
+      VpcId:
+        Ref: CCVPC
+      SecurityGroupIngress:
+      - IpProtocol: tcp
+        FromPort: 80
+        ToPort: 80
+        CidrIp: 0.0.0.0/0
+      SecurityGroupEgress:
+      - IpProtocol: '-1'
+        CidrIp: 0.0.0.0/0
+  WebSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: cc-web-sg
+      GroupDescription: 'Web instances: HTTP only from ALB; optional SSH from SSHLocation'
+      VpcId:
+        Ref: CCVPC
+      SecurityGroupIngress:
+      - IpProtocol: tcp
+        FromPort: 80
+        ToPort: 80
+        SourceSecurityGroupId:
+          Ref: ALBSecurityGroup
+        Description: HTTP from ALB only
+      - IpProtocol: tcp
+        FromPort: 22
+        ToPort: 22
+        CidrIp:
+          Ref: SSHLocation
+        Description: Optional troubleshooting SSH
+      SecurityGroupEgress:
+      - IpProtocol: '-1'
+        CidrIp: 0.0.0.0/0
+  DBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: cc-db-sg
+      GroupDescription: Private RDS access from web instances only
+      VpcId:
+        Ref: CCVPC
+      SecurityGroupIngress:
+      - IpProtocol: tcp
+        FromPort: 3306
+        ToPort: 3306
+        SourceSecurityGroupId:
+          Ref: WebSecurityGroup
+  DBSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupName: cc_db_subnet_group
+      DBSubnetGroupDescription: Private DB subnet group for CC assignment
+      SubnetIds:
+      - Ref: PrivateDBSubnet1
+      - Ref: PrivateDBSubnet2
+  StudentDB:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      DBInstanceIdentifier: cc-student-db
+      DBName: STUDENTS
+      Engine: mysql
+      DBInstanceClass: db.t3.micro
+      AllocatedStorage: '20'
+      StorageType: gp3
+      StorageEncrypted: true
+      MasterUsername:
+        Ref: DBUsername
+      MasterUserPassword:
+        Ref: DBPassword
+      DBSubnetGroupName:
+        Ref: DBSubnetGroup
+      VPCSecurityGroups:
+      - Ref: DBSecurityGroup
+      PubliclyAccessible: false
+      MultiAZ: false
+      BackupRetentionPeriod: 1
+      DeletionProtection: false
+  AppSecret:
+    Type: AWS::SecretsManager::Secret
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      Name: Mydbsecret
+      Description: Student web-app database connection information
+      SecretString:
+        Fn::Sub:
+        - '{"user":"${DBUser}","password":"${DBPass}","host":"${DBHost}","db":"STUDENTS"}'
+        - DBUser:
+            Ref: DBUsername
+          DBPass:
+            Ref: DBPassword
+          DBHost:
+            Fn::GetAtt:
+            - StudentDB
+            - Endpoint.Address
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: cc-web-TG
+      VpcId:
+        Ref: CCVPC
+      Port: 80
+      Protocol: HTTP
+      TargetType: instance
+      HealthCheckEnabled: true
+      HealthCheckProtocol: HTTP
+      HealthCheckPort: traffic-port
+      HealthCheckPath: /students
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 5
+      UnhealthyThresholdCount: 2
+      Matcher:
+        HttpCode: '200'
+  ApplicationLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    DependsOn:
+    - GatewayAttachment
+    - PublicDefaultRoute
+    Properties:
+      Name: cc-alb
+      Scheme: internet-facing
+      Type: application
+      IpAddressType: ipv4
+      SecurityGroups:
+      - Ref: ALBSecurityGroup
+      Subnets:
+      - Ref: PublicSubnet1
+      - Ref: PublicSubnet2
+  HTTPListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn:
+        Ref: ApplicationLoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+      - Type: forward
+        TargetGroupArn:
+          Ref: TargetGroup
+  WebLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: cc-web-lt
+      LaunchTemplateData:
+        ImageId:
+          Ref: LatestAmiId
+        InstanceType: t3.micro
+        KeyName:
+          Ref: KeyName
+        IamInstanceProfile:
+          Name:
+            Ref: InstanceProfileName
+        SecurityGroupIds:
+        - Ref: WebSecurityGroup
+        MetadataOptions:
+          HttpEndpoint: enabled
+          HttpTokens: required
+          HttpPutResponseHopLimit: 2
+        CreditSpecification:
+          CpuCredits: unlimited
+        UserData:
+          Fn::Base64:
+            Fn::Sub: '#!/bin/bash -xe
+
+              apt update -y
+
+              apt install -y nodejs npm git mysql-client
+
+              mkdir -p /home/ubuntu/resources
+
+              git clone ${GitRepoUrl} /home/ubuntu/resources/uni-aws-app
+
+              cd /home/ubuntu/resources/uni-aws-app/codebase_partner
+
+              npm install
+
+              npm install aws aws-sdk
+
+              export APP_PORT=80
+
+              nohup npm start > /var/log/cc-app.log 2>&1 &
+
+
+              cat > /etc/rc.local <<''EOF''
+
+              #!/bin/bash -xe
+
+              cd /home/ubuntu/resources/uni-aws-app/codebase_partner
+
+              export APP_PORT=80
+
+              nohup npm start >> /var/log/cc-app.log 2>&1 &
+
+              exit 0
+
+              EOF
+
+              chmod +x /etc/rc.local
+
+              '
+  WebAutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn: AppSecret
+    Properties:
+      AutoScalingGroupName: cc-web-asg
+      MinSize: '2'
+      DesiredCapacity: '2'
+      MaxSize: '4'
+      VPCZoneIdentifier:
+      - Ref: PublicSubnet1
+      - Ref: PublicSubnet2
+      TargetGroupARNs:
+      - Ref: TargetGroup
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 600
+      DefaultInstanceWarmup: 300
+      LaunchTemplate:
+        LaunchTemplateId:
+          Ref: WebLaunchTemplate
+        Version:
+          Fn::GetAtt:
+          - WebLaunchTemplate
+          - LatestVersionNumber
+      Tags:
+      - Key: Name
+        Value: cc-web-asg-instance
+        PropagateAtLaunch: true
+  TargetTrackingScalingPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName:
+        Ref: WebAutoScalingGroup
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ASGAverageCPUUtilization
+        TargetValue: 50
+        DisableScaleIn: false
+Outputs:
+  ApplicationURL:
+    Description: Student application URL through the ALB
+    Value:
+      Fn::Sub: http://${ApplicationLoadBalancer.DNSName}/students
+  LoadBalancerDNSName:
+    Description: ALB DNS name
+    Value:
+      Fn::GetAtt:
+      - ApplicationLoadBalancer
+      - DNSName
+  RDSEndpoint:
+    Description: RDS endpoint
+    Value:
+      Fn::GetAtt:
+      - StudentDB
+      - Endpoint.Address
+  SecretName:
+    Description: Secrets Manager secret used by the application
+    Value:
+      Ref: AppSecret
